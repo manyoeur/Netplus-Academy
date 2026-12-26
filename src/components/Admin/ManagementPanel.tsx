@@ -40,7 +40,9 @@ import {
   Check,
   LayoutGrid,
   List,
-  SquareStack
+  SquareStack,
+  CloudUpload,
+  Loader2
 } from 'lucide-react';
 import {
   FlashcardCategory,
@@ -57,6 +59,8 @@ import {
   HierarchyContentWorkspace,
   RichMarkdownEditor
 } from '../Courses/HierarchyContentWorkspace';
+import { CloudSyncIndicator } from '../Courses/CloudSyncIndicator';
+import { UnsavedChangesModal } from '../Courses/UnsavedChangesModal';
 import {
   resolveCourseHierarchy,
   getModuleSectionBreadcrumb,
@@ -122,10 +126,40 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
     createInstructorInvite,
     createStudentInvites,
     resendInvitation,
-    revokeInvitation
+    revokeInvitation,
+    cloudSyncState,
+    lastCloudSyncAt,
+    cloudSyncError,
+    isMigratingToCloud,
+    migrationSummary,
+    refreshFromCloud,
+    syncAllDataToCloud
   } = useAcademy();
 
   const isAdmin = currentUser.role === 'admin';
+  const [isHierarchyModalDirty, setIsHierarchyModalDirty] = useState(false);
+  const [confirmCloseHierarchyModal, setConfirmCloseHierarchyModal] = useState(false);
+  const [showMigrationBanner, setShowMigrationBanner] = useState(false);
+
+  const handleAdminCloudSync = async () => {
+    const summary = await syncAllDataToCloud();
+    setShowMigrationBanner(true);
+    if (summary.warnings.length === 0) {
+      showToast(
+        `Synced ${summary.coursesSynced} courses, ${summary.classesSynced} classes & ${summary.progressSynced} progress records`
+      );
+    } else {
+      showToast(`Cloud sync completed with ${summary.warnings.length} warning(s)`);
+    }
+  };
+
+  const requestCloseHierarchyModal = () => {
+    if (isHierarchyModalDirty) {
+      setConfirmCloseHierarchyModal(true);
+      return;
+    }
+    setHierarchyEditorModal(null);
+  };
 
   // Tab: 'courses' | 'progress' | 'accounts' | 'invite-instructors' | 'invite-students'
   const [activeTab, setActiveTab] = useState<ManagementTab>(
@@ -1437,10 +1471,18 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <CloudSyncIndicator
+            state={cloudSyncState}
+            lastSyncAt={lastCloudSyncAt}
+            error={cloudSyncError}
+            onRetry={refreshFromCloud}
+            variant="inverted"
+          />
           <button
+            type="button"
             onClick={openAddCourseModal}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all"
+            className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold shadow-md transition-all whitespace-nowrap shrink-0"
           >
             <Plus className="w-4 h-4" />
             <span>Add New Course</span>
@@ -2761,6 +2803,23 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={handleAdminCloudSync}
+                      disabled={isMigratingToCloud}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 text-xs font-semibold text-blue-700 dark:text-cyan-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                      title="Push all local courses, chapters, modules, classes, and student progress to Firestore"
+                    >
+                      {isMigratingToCloud ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <CloudUpload className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>{isMigratingToCloud ? 'Syncing…' : 'Sync Local Data to Cloud'}</span>
+                    </button>
+                  )}
+
                   {courses.length > 0 && (() => {
                     const anyExpanded = courses.some(c => !collapsedCourseIds[c.id]);
                     return (
@@ -2826,6 +2885,47 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
                   </div>
                 </div>
               </div>
+
+              {showMigrationBanner && migrationSummary && (
+                <div
+                  className={`flex flex-col sm:flex-row sm:items-start justify-between gap-3 px-4 py-3 rounded-2xl border text-xs ${
+                    migrationSummary.warnings.length > 0
+                      ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                      : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                  }`}
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 font-bold">
+                      {migrationSummary.warnings.length > 0 ? (
+                        <AlertTriangle className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <CheckCircle className="w-4 h-4 shrink-0" />
+                      )}
+                      <span className="tabular-nums">
+                        Synced {migrationSummary.coursesSynced} courses ({migrationSummary.chaptersSynced} chapters, {migrationSummary.modulesSynced} modules), {migrationSummary.classesSynced} classes, and {migrationSummary.progressSynced} student progress records.
+                      </span>
+                    </div>
+                    {migrationSummary.warnings.length > 0 && (
+                      <ul className="list-disc list-inside text-[11px] space-y-0.5 opacity-90">
+                        {migrationSummary.warnings.slice(0, 4).map((w, idx) => (
+                          <li key={idx}>{w}</li>
+                        ))}
+                        {migrationSummary.warnings.length > 4 && (
+                          <li>And {migrationSummary.warnings.length - 4} more warning(s).</li>
+                        )}
+                      </ul>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowMigrationBanner(false)}
+                    className="p-1 rounded-lg hover:bg-black/10 dark:hover:bg-white/10 transition-colors shrink-0 self-start"
+                    title="Dismiss summary"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               <div
                 className={
@@ -4521,14 +4621,22 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
                       : `Chapter Content Editor · ${targetChapter.chapterNumber} ${targetChapter.title}`}
                   </h3>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setHierarchyEditorModal(null)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                  <span>Close</span>
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  {isHierarchyModalDirty && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-[11px] font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                      <span>Unsaved</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={requestCloseHierarchyModal}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Close</span>
+                  </button>
+                </div>
               </div>
 
               <div className="p-4 sm:p-6 max-h-[82vh] overflow-y-auto">
@@ -4538,6 +4646,7 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
                   section={targetSection}
                   canEdit={true}
                   startInEditMode={true}
+                  onDirtyChange={setIsHierarchyModalDirty}
                   onSelectSection={(chId, secId) =>
                     setHierarchyEditorModal({
                       courseId: modalCourse.id,
@@ -4548,7 +4657,7 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
                   onSaveContent={(payload) =>
                     handleSaveCardHierarchyContent(modalCourse, modalHierarchy, payload)
                   }
-                  onBackToActiveModule={() => setHierarchyEditorModal(null)}
+                  onBackToActiveModule={requestCloseHierarchyModal}
                 />
               </div>
             </div>
@@ -5040,6 +5149,19 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
           </div>
         </div>
       )}
+
+      <UnsavedChangesModal
+        open={confirmCloseHierarchyModal}
+        title="Close editor with unsaved changes?"
+        description="You have edits in this chapter or section that have not been saved yet. Closing now will discard your draft."
+        confirmLabel="Discard & Close"
+        onKeepEditing={() => setConfirmCloseHierarchyModal(false)}
+        onConfirmDiscard={() => {
+          setConfirmCloseHierarchyModal(false);
+          setIsHierarchyModalDirty(false);
+          setHierarchyEditorModal(null);
+        }}
+      />
     </div>
   );
 };

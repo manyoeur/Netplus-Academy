@@ -48,6 +48,9 @@ import {
   updateMarkdownVideoAtIndex
 } from './MarkdownVideoModal';
 import { MarkdownVideoEmbed } from './MarkdownVideoEmbed';
+import { useAcademy } from '../../context/AcademyContext';
+import { CloudSyncIndicator } from './CloudSyncIndicator';
+import { UnsavedChangesModal } from './UnsavedChangesModal';
 
 interface HierarchyContentWorkspaceProps {
   courseCode: string;
@@ -67,6 +70,7 @@ interface HierarchyContentWorkspaceProps {
   }) => void;
   onBackToActiveModule: () => void;
   activeModuleTitle?: string;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
 const STANDALONE_IMAGE_RE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
@@ -1061,8 +1065,10 @@ export const HierarchyContentWorkspace: React.FC<HierarchyContentWorkspaceProps>
   onSelectSection,
   onSaveContent,
   onBackToActiveModule,
-  activeModuleTitle
+  activeModuleTitle,
+  onDirtyChange
 }) => {
+  const { cloudSyncState, lastCloudSyncAt, cloudSyncError, refreshFromCloud } = useAcademy();
   const isSectionLevel = Boolean(section);
   const targetTitle = section ? section.title : chapter.title;
   const targetSummary = section ? section.summary || '' : chapter.summary || '';
@@ -1080,6 +1086,31 @@ export const HierarchyContentWorkspace: React.FC<HierarchyContentWorkspaceProps>
   const [draftTitle, setDraftTitle] = useState<string>(targetTitle);
   const [draftSummary, setDraftSummary] = useState<string>(targetSummary);
   const [draftContent, setDraftContent] = useState<string>(targetContent);
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<(() => void) | null>(null);
+
+  const isDirty =
+    canEdit &&
+    isEditing &&
+    (draftTitle !== targetTitle ||
+      draftSummary !== targetSummary ||
+      draftContent !== targetContent);
+
+  useEffect(() => {
+    onDirtyChange?.(isDirty);
+    return () => {
+      onDirtyChange?.(false);
+    };
+  }, [isDirty, onDirtyChange]);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
 
   // Reset editor state only when navigating to a different chapter or section
   useEffect(() => {
@@ -1140,11 +1171,30 @@ export const HierarchyContentWorkspace: React.FC<HierarchyContentWorkspaceProps>
     setIsEditing(false);
   };
 
-  const handleCancelEdit = () => {
+  const commitCancelEdit = () => {
     setDraftTitle(targetTitle);
     setDraftSummary(targetSummary);
     setDraftContent(targetContent);
     setIsEditing(false);
+  };
+
+  const handleCancelEdit = () => {
+    if (isDirty) {
+      setPendingDiscardAction(() => commitCancelEdit);
+      return;
+    }
+    commitCancelEdit();
+  };
+
+  const handleBackWithGuard = () => {
+    if (isDirty) {
+      setPendingDiscardAction(() => () => {
+        commitCancelEdit();
+        onBackToActiveModule();
+      });
+      return;
+    }
+    onBackToActiveModule();
   };
 
   return (
@@ -1168,6 +1218,24 @@ export const HierarchyContentWorkspace: React.FC<HierarchyContentWorkspaceProps>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {canEdit && isEditing && (
+              <>
+                <CloudSyncIndicator
+                  state={cloudSyncState}
+                  lastSyncAt={lastCloudSyncAt}
+                  error={cloudSyncError}
+                  onRetry={refreshFromCloud}
+                  compact
+                />
+                {isDirty && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-[11px] font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap shrink-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                    <span>Unsaved changes</span>
+                  </span>
+                )}
+              </>
+            )}
+
             {canEdit && (
               !isEditing ? (
                 <button
@@ -1193,7 +1261,7 @@ export const HierarchyContentWorkspace: React.FC<HierarchyContentWorkspaceProps>
             {activeModuleTitle && (
               <button
                 type="button"
-                onClick={onBackToActiveModule}
+                onClick={handleBackWithGuard}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-400 dark:hover:border-cyan-500 transition-colors whitespace-nowrap shrink-0"
               >
                 <BookOpen className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400" />
@@ -1320,6 +1388,18 @@ export const HierarchyContentWorkspace: React.FC<HierarchyContentWorkspaceProps>
           </div>
         )}
       </div>
+
+      <UnsavedChangesModal
+        open={Boolean(pendingDiscardAction)}
+        title="Discard unsaved content changes?"
+        description={`You have unsaved edits in ${targetNumber} ${targetTitle}. If you leave now, those changes will be lost.`}
+        onKeepEditing={() => setPendingDiscardAction(null)}
+        onConfirmDiscard={() => {
+          const action = pendingDiscardAction;
+          setPendingDiscardAction(null);
+          action?.();
+        }}
+      />
     </div>
   );
 };
@@ -1348,6 +1428,7 @@ export const ModuleContentWorkspace: React.FC<ModuleContentWorkspaceProps> = ({
   onSaveModuleContent,
   children
 }) => {
+  const { cloudSyncState, lastCloudSyncAt, cloudSyncError, refreshFromCloud } = useAcademy();
   const itemNumber = breadcrumb?.itemNumber || `M${moduleIndex + 1}`;
   const targetContent = module.contentMarkdown || '';
 
@@ -1365,6 +1446,27 @@ export const ModuleContentWorkspace: React.FC<ModuleContentWorkspaceProps> = ({
   const [draftVideoUrl, setDraftVideoUrl] = useState<string>(module.videoUrl || '');
   const [draftVideoDuration, setDraftVideoDuration] = useState<string>(module.videoDuration || '');
   const [draftContent, setDraftContent] = useState<string>(targetContent);
+  const [pendingDiscardCancel, setPendingDiscardCancel] = useState<boolean>(false);
+
+  const isDirty =
+    canEdit &&
+    isEditing &&
+    (draftTitle !== module.title ||
+      draftSummary !== (module.summary || '') ||
+      Number(draftDurationMin) !== (module.durationMin || 20) ||
+      draftVideoUrl !== (module.videoUrl || '') ||
+      draftVideoDuration !== (module.videoDuration || '') ||
+      draftContent !== targetContent);
+
+  useEffect(() => {
+    if (!isDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isDirty]);
 
   // Reset editor state only when switching to a different lesson module
   useEffect(() => {
@@ -1467,7 +1569,7 @@ export const ModuleContentWorkspace: React.FC<ModuleContentWorkspaceProps> = ({
     setIsEditing(false);
   };
 
-  const handleCancelEdit = () => {
+  const commitCancelEdit = () => {
     setDraftTitle(module.title);
     setDraftSummary(module.summary || '');
     setDraftDurationMin(module.durationMin || 20);
@@ -1475,6 +1577,14 @@ export const ModuleContentWorkspace: React.FC<ModuleContentWorkspaceProps> = ({
     setDraftVideoDuration(module.videoDuration || '');
     setDraftContent(targetContent);
     setIsEditing(false);
+  };
+
+  const handleCancelEdit = () => {
+    if (isDirty) {
+      setPendingDiscardCancel(true);
+      return;
+    }
+    commitCancelEdit();
   };
 
   return (
@@ -1505,6 +1615,23 @@ export const ModuleContentWorkspace: React.FC<ModuleContentWorkspaceProps> = ({
 
           {canEdit && (
             <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {isEditing && (
+                <>
+                  <CloudSyncIndicator
+                    state={cloudSyncState}
+                    lastSyncAt={lastCloudSyncAt}
+                    error={cloudSyncError}
+                    onRetry={refreshFromCloud}
+                    compact
+                  />
+                  {isDirty && (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-[11px] font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap shrink-0">
+                      <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+                      <span>Unsaved changes</span>
+                    </span>
+                  )}
+                </>
+              )}
               {!isEditing ? (
                 <button
                   type="button"
@@ -1689,6 +1816,17 @@ export const ModuleContentWorkspace: React.FC<ModuleContentWorkspaceProps> = ({
 
       {/* Render Interactive Module Body (Video / Lab / PCAP / Quiz) when not editing */}
       {!(canEdit && isEditing) && module.type !== 'theory' && children}
+
+      <UnsavedChangesModal
+        open={pendingDiscardCancel}
+        title="Discard unsaved lesson changes?"
+        description={`You have unsaved edits in ${itemNumber} ${module.title}. Leaving edit mode now will discard your draft.`}
+        onKeepEditing={() => setPendingDiscardCancel(false)}
+        onConfirmDiscard={() => {
+          setPendingDiscardCancel(false);
+          commitCancelEdit();
+        }}
+      />
     </div>
   );
 };

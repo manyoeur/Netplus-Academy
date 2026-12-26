@@ -44,6 +44,8 @@ import {
   toChapterConfigFromHierarchy
 } from '../../utils/courseHierarchy';
 import { RichMarkdownEditor } from '../Courses/HierarchyContentWorkspace';
+import { CloudSyncIndicator } from '../Courses/CloudSyncIndicator';
+import { UnsavedChangesModal } from '../Courses/UnsavedChangesModal';
 import {
   FlashcardCategory,
   FlashcardItem
@@ -173,8 +175,14 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
     deleteModuleFromCourse,
     reorderModuleInCourse,
     setCourseModulesOrder,
-    updateCourse
+    updateCourse,
+    cloudSyncState,
+    lastCloudSyncAt,
+    cloudSyncError,
+    refreshFromCloud
   } = useAcademy();
+
+  const [pendingCloseConfirm, setPendingCloseConfirm] = useState(false);
 
   const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
   const [activeDropIndex, setActiveDropIndex] = useState<number | null>(null);
@@ -643,6 +651,42 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
     summary: '',
     contentMarkdown: ''
   });
+
+  const isInspectorDirty = useMemo(() => {
+    if (inspectorTarget.kind === 'chapter-content' && selectedHierarchyChapter) {
+      return (
+        hierarchyContentDraft.title !== selectedHierarchyChapter.title ||
+        hierarchyContentDraft.summary !== (selectedHierarchyChapter.summary || '') ||
+        hierarchyContentDraft.contentMarkdown !== (selectedHierarchyChapter.contentMarkdown || '')
+      );
+    }
+    if (inspectorTarget.kind === 'section-content' && selectedHierarchySection) {
+      return (
+        hierarchyContentDraft.title !== selectedHierarchySection.title ||
+        hierarchyContentDraft.summary !== (selectedHierarchySection.summary || '') ||
+        hierarchyContentDraft.contentMarkdown !== (selectedHierarchySection.contentMarkdown || '')
+      );
+    }
+    return false;
+  }, [inspectorTarget, selectedHierarchyChapter, selectedHierarchySection, hierarchyContentDraft]);
+
+  useEffect(() => {
+    if (!isInspectorDirty) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [isInspectorDirty]);
+
+  const handleRequestClose = () => {
+    if (isInspectorDirty) {
+      setPendingCloseConfirm(true);
+      return;
+    }
+    onClose();
+  };
 
   useEffect(() => {
     if (inspectorTarget.kind === 'quiz-module' && selectedQuizModule) {
@@ -1221,7 +1265,7 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
         <div className="flex items-start sm:items-center gap-3 min-w-0">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
@@ -1246,6 +1290,19 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <CloudSyncIndicator
+            state={cloudSyncState}
+            lastSyncAt={lastCloudSyncAt}
+            error={cloudSyncError}
+            onRetry={refreshFromCloud}
+            compact
+          />
+          {isInspectorDirty && (
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-[11px] font-semibold text-amber-700 dark:text-amber-300 whitespace-nowrap shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse" />
+              <span>Unsaved draft</span>
+            </span>
+          )}
           {course.modules.length > 1 &&
             (moduleBreakdown.retentionChecks > 0 || moduleBreakdown.hasRestorableChecks) && (
               <button
@@ -3190,6 +3247,18 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
           )}
         </aside>
       </div>
+
+      <UnsavedChangesModal
+        open={pendingCloseConfirm}
+        title="Leave Module Builder with unsaved changes?"
+        description="You have unsaved edits in the content inspector panel. Going back to All Courses will discard your draft."
+        confirmLabel="Leave & Discard"
+        onKeepEditing={() => setPendingCloseConfirm(false)}
+        onConfirmDiscard={() => {
+          setPendingCloseConfirm(false);
+          onClose();
+        }}
+      />
     </div>
   );
 };

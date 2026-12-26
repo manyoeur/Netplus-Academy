@@ -54,8 +54,24 @@ import {
   deleteQuickNoteFromFirestore,
   fetchCourseBookmarksFromFirestore,
   saveCourseBookmarkToFirestore,
-  deleteCourseBookmarkFromFirestore
+  deleteCourseBookmarkFromFirestore,
+  fetchAllCoursesFromFirestore,
+  saveCourseToFirestore,
+  saveCourseMetaToFirestore,
+  saveCourseModuleToFirestore,
+  deleteCourseModuleFromFirestore,
+  deleteCourseFromFirestore,
+  fetchCourseClassesFromFirestore,
+  saveCourseClassToFirestore,
+  deleteCourseClassFromFirestore,
+  fetchStudentProgressFromFirestore,
+  saveStudentProgressToFirestore,
+  migrateAllAcademyDataToFirestore
 } from '../firebase';
+import {
+  CloudMigrationSummary,
+  CloudSyncState
+} from '../utils/courseCloudSync';
 import {
   CardMasteryStatus,
   PersonalFlashcard,
@@ -223,6 +239,15 @@ interface AcademyContextType {
   deleteModuleFromCourse: (courseId: string, moduleId: string) => void;
   reorderModuleInCourse: (courseId: string, moduleId: string, direction: 'up' | 'down') => void;
   setCourseModulesOrder: (courseId: string, modules: CourseModule[]) => void;
+
+  // Multi-device Cloud Sync (Firestore)
+  cloudSyncState: CloudSyncState;
+  lastCloudSyncAt: string | null;
+  cloudSyncError: string | null;
+  isMigratingToCloud: boolean;
+  migrationSummary: CloudMigrationSummary | null;
+  refreshFromCloud: () => Promise<void>;
+  syncAllDataToCloud: () => Promise<CloudMigrationSummary>;
 
   // Classes & Instructor My Class Management
   classes: CourseClass[];
@@ -981,6 +1006,244 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
   });
 
+  // Cloud Sync State (Firestore multi-device persistence)
+  const [cloudSyncState, setCloudSyncState] = useState<CloudSyncState>('idle');
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
+  const [cloudSyncError, setCloudSyncError] = useState<string | null>(null);
+  const [isMigratingToCloud, setIsMigratingToCloud] = useState<boolean>(false);
+  const [migrationSummary, setMigrationSummary] = useState<CloudMigrationSummary | null>(null);
+
+  const coursesRef = useRef<Course[]>(courses);
+  const classesRef = useRef<CourseClass[]>(classes);
+  const progressRef = useRef<StudentProgressRecord[]>(studentProgressList);
+  const usersRef = useRef<User[]>(allUsers);
+  const currentUserRef = useRef<User>(currentUser);
+  const isOfflineRef = useRef<boolean>(isOffline);
+
+  useEffect(() => { coursesRef.current = courses; }, [courses]);
+  useEffect(() => { classesRef.current = classes; }, [classes]);
+  useEffect(() => { progressRef.current = studentProgressList; }, [studentProgressList]);
+  useEffect(() => { usersRef.current = allUsers; }, [allUsers]);
+  useEffect(() => { currentUserRef.current = currentUser; }, [currentUser]);
+  useEffect(() => {
+    isOfflineRef.current = isOffline;
+    if (isOffline) {
+      setCloudSyncState('offline');
+    } else if (cloudSyncState === 'offline') {
+      setCloudSyncState(lastCloudSyncAt ? 'synced' : 'idle');
+    }
+  }, [isOffline]);
+
+  const activeCloudWritesRef = useRef<number>(0);
+
+  const canWriteCurriculumToCloud = () => {
+    const role = currentUserRef.current.role;
+    return (
+      !isOfflineRef.current &&
+      Boolean(auth.currentUser?.emailVerified) &&
+      (role === 'admin' || role === 'instructor')
+    );
+  };
+
+  const canWriteProgressToCloud = () => {
+    return !isOfflineRef.current && Boolean(auth.currentUser?.emailVerified);
+  };
+
+  const runCloudWrite = async <T,>(
+    task: () => Promise<T>,
+    opts?: { warningExtractor?: (result: T) => string | undefined }
+  ): Promise<T | undefined> => {
+    if (isOfflineRef.current) {
+      setCloudSyncState('offline');
+      return undefined;
+    }
+    if (!auth.currentUser || !auth.currentUser.emailVerified) {
+      return undefined;
+    }
+    activeCloudWritesRef.current += 1;
+    setCloudSyncState('syncing');
+    setCloudSyncError(null);
+    try {
+      const result = await task();
+      const warning = opts?.warningExtractor?.(result);
+      if (warning) {
+        setCloudSyncError(warning);
+        setCloudSyncState('error');
+      } else {
+        setLastCloudSyncAt(new Date().toISOString());
+        if (activeCloudWritesRef.current <= 1) {
+          setCloudSyncState('synced');
+        }
+      }
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Cloud sync failed.';
+      setCloudSyncError(msg);
+      setCloudSyncState('error');
+      return undefined;
+    } finally {
+      activeCloudWritesRef.current = Math.max(0, activeCloudWritesRef.current - 1);
+    }
+  };
+
+  const refreshFromCloud = async (): Promise<void> => {
+    if (isOfflineRef.current) {
+      setCloudSyncState('offline');
+      return;
+    }
+    if (!auth.currentUser || !auth.currentUser.emailVerified) {
+      return;
+    }
+    const role = currentUserRef.current.role;
+    const isStaff = role === 'admin' || role === 'instructor';
+    setCloudSyncState('syncing');
+    setCloudSyncError(null);
+    try {
+      const [remoteCourses, remoteClasses, remoteProgress] = await Promise.all([
+        fetchAllCoursesFromFirestore(isStaff),
+        fetchCourseClassesFromFirestore(isStaff),
+        fetchStudentProgressFromFirestore(isStaff)
+      ]);
+
+      // Only replace local cache if Firestore has data (never wipe local cache or auto-seed on empty snapshot)
+      if (remoteCourses && remoteCourses.length > 0) {
+        setCourses(remoteCourses);
+      }
+      if (remoteClasses && remoteClasses.length > 0) {
+        setClasses(remoteClasses);
+      }
+      if (remoteProgress && remoteProgress.records.length > 0) {
+        setStudentProgressList(prev => {
+          const map = new Map<string, StudentProgressRecord>();
+          prev.forEach(p => map.set(`${p.studentId}::${p.courseId}`, p));
+          remoteProgress.records.forEach(rp => map.set(`${rp.studentId}::${rp.courseId}`, rp));
+          return Array.from(map.values());
+        });
+
+        const completedMap = remoteProgress.completedByUserCourse;
+        if (Object.keys(completedMap).length > 0) {
+          setAllUsers(prev =>
+            prev.map(u => {
+              const additions: string[] = [];
+              Object.entries(completedMap).forEach(([key, modIds]) => {
+                if (key.startsWith(`${u.id}::`)) {
+                  modIds.forEach(id => {
+                    if (!u.completedModuleIds.includes(id) && !additions.includes(id)) {
+                      additions.push(id);
+                    }
+                  });
+                }
+              });
+              if (additions.length === 0) return u;
+              return { ...u, completedModuleIds: [...u.completedModuleIds, ...additions] };
+            })
+          );
+        }
+      }
+
+      setLastCloudSyncAt(new Date().toISOString());
+      setCloudSyncState('synced');
+    } catch (err) {
+      setCloudSyncError(err instanceof Error ? err.message : 'Failed to refresh from Cloud.');
+      setCloudSyncState('error');
+    }
+  };
+
+  const syncAllDataToCloud = async (): Promise<CloudMigrationSummary> => {
+    const role = currentUserRef.current.role;
+    if (role !== 'admin' && role !== 'instructor') {
+      const denied: CloudMigrationSummary = {
+        coursesSynced: 0,
+        chaptersSynced: 0,
+        modulesSynced: 0,
+        classesSynced: 0,
+        progressSynced: 0,
+        warnings: ['Only admins or instructors can migrate academy data to Firestore.'],
+        completedAt: new Date().toISOString()
+      };
+      setMigrationSummary(denied);
+      return denied;
+    }
+
+    if (isOfflineRef.current) {
+      const offlineRes: CloudMigrationSummary = {
+        coursesSynced: 0,
+        chaptersSynced: 0,
+        modulesSynced: 0,
+        classesSynced: 0,
+        progressSynced: 0,
+        warnings: ['You are currently offline. Reconnect to sync local data to Firestore.'],
+        completedAt: new Date().toISOString()
+      };
+      setCloudSyncState('offline');
+      setMigrationSummary(offlineRes);
+      return offlineRes;
+    }
+
+    setIsMigratingToCloud(true);
+    setCloudSyncState('syncing');
+    setCloudSyncError(null);
+    try {
+      const summary = await migrateAllAcademyDataToFirestore({
+        courses: coursesRef.current,
+        classes: classesRef.current,
+        progressRecords: progressRef.current,
+        getCompletedModuleIds: (studentId, courseId) => {
+          const user = usersRef.current.find(u => u.id === studentId);
+          const course = coursesRef.current.find(c => c.id === courseId);
+          if (!user || !course) return [];
+          const courseModIds = new Set(course.modules.map(m => m.id));
+          return user.completedModuleIds.filter(id => courseModIds.has(id));
+        }
+      });
+      setMigrationSummary(summary);
+      if (summary.warnings.length > 0) {
+        setCloudSyncError(summary.warnings[0]);
+        setCloudSyncState('error');
+      } else {
+        setLastCloudSyncAt(summary.completedAt);
+        setCloudSyncState('synced');
+      }
+      triggerSystemNotification(
+        'Cloud Sync Complete',
+        `Synced ${summary.coursesSynced} courses (${summary.chaptersSynced} chapters, ${summary.modulesSynced} modules), ${summary.classesSynced} classes, and ${summary.progressSynced} progress records.`,
+        'system'
+      );
+      return summary;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Migration failed.';
+      const failed: CloudMigrationSummary = {
+        coursesSynced: 0,
+        chaptersSynced: 0,
+        modulesSynced: 0,
+        classesSynced: 0,
+        progressSynced: 0,
+        warnings: [msg],
+        completedAt: new Date().toISOString()
+      };
+      setCloudSyncError(msg);
+      setCloudSyncState('error');
+      setMigrationSummary(failed);
+      return failed;
+    } finally {
+      setIsMigratingToCloud(false);
+    }
+  };
+
+  // Hydrate courses, classes, and progress once Firebase Auth is ready
+  const cloudHydratedForUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!authReady || isOffline) return;
+    const fbUid = auth.currentUser?.uid;
+    if (!fbUid || !auth.currentUser?.emailVerified) {
+      cloudHydratedForUidRef.current = null;
+      return;
+    }
+    if (cloudHydratedForUidRef.current === fbUid) return;
+    cloudHydratedForUidRef.current = fbUid;
+    refreshFromCloud().catch(() => {});
+  }, [authReady, isAuthenticated, currentUser.id, currentUser.role, isOffline]);
+
   // Save changes to localStorage for offline cache
   useEffect(() => {
     localStorage.setItem(`${STORAGE_PREFIX}users`, JSON.stringify(allUsers));
@@ -1727,7 +1990,10 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         expiresAt: enrollmentDates.expiresAt
       };
       setStudentProgressList(prev => [newProgress, ...prev.filter(p => !(p.studentId === currentUser.id && p.courseId === courseId))]);
-      
+      if (canWriteProgressToCloud()) {
+        runCloudWrite(() => saveStudentProgressToFirestore(newProgress, [])).catch(() => {});
+      }
+
       triggerSystemNotification(
         `Enrolled in ${course.code}`,
         `You have successfully registered for ${course.title}. Access active from ${enrollmentDates.startDate} until ${enrollmentDates.expiresAt}.`,
@@ -2032,29 +2298,51 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     // Update StudentProgressList
     if (targetCourse) {
-      const userCompletedInCourse = targetCourse.modules.filter(m => 
-        currentUser.completedModuleIds.includes(m.id) || m.id === moduleId
-      ).length;
-      const progressPercent = Math.round((userCompletedInCourse / targetCourse.modules.length) * 100);
+      const completedModIds = targetCourse.modules
+        .filter(m => currentUser.completedModuleIds.includes(m.id) || m.id === moduleId)
+        .map(m => m.id);
+      const userCompletedInCourse = completedModIds.length;
+      const progressPercent = Math.round((userCompletedInCourse / Math.max(1, targetCourse.modules.length)) * 100);
 
+      let syncedRecord: StudentProgressRecord | null = null;
       setStudentProgressList(prev => {
         const existing = prev.find(p => p.studentId === currentUser.id && p.courseId === courseId);
         if (existing) {
-          return prev.map(p => {
-            if (p.studentId === currentUser.id && p.courseId === courseId) {
-              return {
-                ...p,
-                progressPercent,
-                completedModulesCount: userCompletedInCourse,
-                status: progressPercent === 100 ? 'completed' : 'active',
-                lastActive: 'Just now',
-              };
-            }
-            return p;
-          });
+          syncedRecord = {
+            ...existing,
+            progressPercent,
+            completedModulesCount: userCompletedInCourse,
+            totalModulesCount: targetCourse.modules.length,
+            status: progressPercent === 100 ? 'completed' : 'active',
+            lastActive: 'Just now'
+          };
+          return prev.map(p =>
+            p.studentId === currentUser.id && p.courseId === courseId ? syncedRecord! : p
+          );
         }
         return prev;
       });
+
+      if (canWriteProgressToCloud()) {
+        const existingOrNew: StudentProgressRecord = syncedRecord ||
+          progressRef.current.find(p => p.studentId === currentUser.id && p.courseId === courseId) || {
+            studentId: currentUser.id,
+            studentName: currentUser.name,
+            studentEmail: currentUser.email,
+            avatar: currentUser.avatar,
+            courseId: targetCourse.id,
+            courseCode: targetCourse.code,
+            courseTitle: targetCourse.title,
+            progressPercent,
+            completedModulesCount: userCompletedInCourse,
+            totalModulesCount: targetCourse.modules.length,
+            quizAverage: 0,
+            lastActive: 'Just now',
+            status: progressPercent === 100 ? 'completed' : 'active',
+            timeSpentHours: 0.2
+          };
+        runCloudWrite(() => saveStudentProgressToFirestore(existingOrNew, completedModIds)).catch(() => {});
+      }
 
       // If finished all modules, auto generate certificate!
       if (progressPercent === 100) {
@@ -2067,6 +2355,7 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     recordLearningActivity('Quiz completion');
     recordStudyTime(120, 'course');
     const safeAvg = Math.max(0, Math.min(100, Math.round(averageScore)));
+    const existing = progressRef.current.find(p => p.studentId === currentUser.id && p.courseId === courseId);
     setStudentProgressList(prev =>
       prev.map(p =>
         p.studentId === currentUser.id && p.courseId === courseId
@@ -2074,6 +2363,14 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : p
       )
     );
+    if (existing && canWriteProgressToCloud()) {
+      const course = coursesRef.current.find(c => c.id === courseId);
+      const courseModIds = new Set((course?.modules || []).map(m => m.id));
+      const completedIds = currentUser.completedModuleIds.filter(id => courseModIds.has(id));
+      runCloudWrite(() =>
+        saveStudentProgressToFirestore({ ...existing, quizAverage: safeAvg, lastActive: 'Just now' }, completedIds)
+      ).catch(() => {});
+    }
   };
 
   const addCourse = (newCourse: Course) => {
@@ -2083,6 +2380,12 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       createdByEmail: newCourse.createdByEmail || currentUser.email
     };
     setCourses(prev => [courseWithOwner, ...prev]);
+    if (canWriteCurriculumToCloud()) {
+      runCloudWrite(
+        () => saveCourseToFirestore(courseWithOwner),
+        { warningExtractor: res => (res.warnings.length > 0 ? res.warnings[0] : undefined) }
+      ).catch(() => {});
+    }
     triggerSystemNotification(
       `New Course Published: ${courseWithOwner.code}`,
       `${courseWithOwner.title} has been added to the academy catalog.`,
@@ -2092,9 +2395,24 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const updateCourse = (courseId: string, updated: Partial<Course>) => {
     const today = new Date().toISOString().split('T')[0];
+    const current = coursesRef.current.find(c => c.id === courseId);
+    const nextCourse: Course | undefined = current ? { ...current, ...updated, updatedAt: today } : undefined;
     setCourses(prev =>
       prev.map(c => (c.id === courseId ? { ...c, ...updated, updatedAt: today } : c))
     );
+    if (nextCourse && canWriteCurriculumToCloud()) {
+      if (updated.chapters || updated.modules) {
+        runCloudWrite(
+          () => saveCourseToFirestore(nextCourse, { pruneRemoved: Boolean(updated.chapters || updated.modules) }),
+          { warningExtractor: res => (res.warnings.length > 0 ? res.warnings[0] : undefined) }
+        ).catch(() => {});
+      } else {
+        runCloudWrite(
+          () => saveCourseMetaToFirestore(nextCourse),
+          { warningExtractor: res => (!res.ok ? res.warning : undefined) }
+        ).catch(() => {});
+      }
+    }
     if (updated.code || updated.title) {
       setStudentProgressList(prev =>
         prev.map(p =>
@@ -2117,6 +2435,9 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const deleteCourse = (courseId: string) => {
     setCourses(prev => prev.filter(c => c.id !== courseId));
+    if (canWriteCurriculumToCloud()) {
+      runCloudWrite(() => deleteCourseFromFirestore(courseId)).catch(() => {});
+    }
     setCourseBookmarks(prev => {
       if (!prev.some(b => b.courseId === courseId)) return prev;
       const next = prev.filter(b => b.courseId !== courseId);
@@ -2128,6 +2449,27 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const addModuleToCourse = (courseId: string, newModule: CourseModule, insertAtIndex?: number) => {
     const today = new Date().toISOString().split('T')[0];
+    const current = coursesRef.current.find(c => c.id === courseId);
+    let nextCourse: Course | undefined;
+    if (current) {
+      const modules = [...current.modules];
+      if (typeof insertAtIndex === 'number' && insertAtIndex >= 0 && insertAtIndex <= modules.length) {
+        modules.splice(insertAtIndex, 0, newModule);
+      } else {
+        modules.push(newModule);
+      }
+      nextCourse = {
+        ...current,
+        chapters: mergeModuleHierarchyIntoChapters(
+          current.chapters,
+          newModule.chapterTitle,
+          newModule.mainContentTitle
+        ),
+        modules,
+        modulesCount: modules.length,
+        updatedAt: today
+      };
+    }
     setCourses(prev =>
       prev.map(c => {
         if (c.id === courseId) {
@@ -2156,10 +2498,19 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return c;
       })
     );
+    if (nextCourse && canWriteCurriculumToCloud()) {
+      runCloudWrite(
+        () => saveCourseToFirestore(nextCourse!),
+        { warningExtractor: res => (res.warnings.length > 0 ? res.warnings[0] : undefined) }
+      ).catch(() => {});
+    }
   };
 
   const updateModuleInCourse = (courseId: string, moduleId: string, updated: Partial<CourseModule>) => {
     const today = new Date().toISOString().split('T')[0];
+    const current = coursesRef.current.find(c => c.id === courseId);
+    const modIndex = current ? current.modules.findIndex(m => m.id === moduleId) : -1;
+    const nextMod = current && modIndex >= 0 ? { ...current.modules[modIndex], ...updated } : undefined;
     setCourses(prev =>
       prev.map(c => {
         if (c.id === courseId) {
@@ -2181,10 +2532,17 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return c;
       })
     );
+    if (current && nextMod && modIndex >= 0 && canWriteCurriculumToCloud()) {
+      runCloudWrite(
+        () => saveCourseModuleToFirestore(courseId, nextMod, modIndex),
+        { warningExtractor: res => (!res.ok ? res.warning : undefined) }
+      ).catch(() => {});
+    }
   };
 
   const deleteModuleFromCourse = (courseId: string, moduleId: string) => {
     const today = new Date().toISOString().split('T')[0];
+    const current = coursesRef.current.find(c => c.id === courseId);
     setCourses(prev =>
       prev.map(c => {
         if (c.id === courseId) {
@@ -2199,10 +2557,34 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return c;
       })
     );
+    if (current && canWriteCurriculumToCloud()) {
+      const nextModules = current.modules.filter(m => m.id !== moduleId);
+      runCloudWrite(async () => {
+        await deleteCourseModuleFromFirestore(courseId, moduleId);
+        await saveCourseMetaToFirestore({
+          ...current,
+          modules: nextModules,
+          modulesCount: nextModules.length,
+          updatedAt: today
+        });
+      }).catch(() => {});
+    }
   };
 
   const reorderModuleInCourse = (courseId: string, moduleId: string, direction: 'up' | 'down') => {
     const today = new Date().toISOString().split('T')[0];
+    const current = coursesRef.current.find(c => c.id === courseId);
+    let nextCourse: Course | undefined;
+    if (current) {
+      const idx = current.modules.findIndex(m => m.id === moduleId);
+      const targetIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (idx !== -1 && targetIdx >= 0 && targetIdx < current.modules.length) {
+        const modules = [...current.modules];
+        const [moved] = modules.splice(idx, 1);
+        modules.splice(targetIdx, 0, moved);
+        nextCourse = { ...current, modules, updatedAt: today };
+      }
+    }
     setCourses(prev =>
       prev.map(c => {
         if (c.id !== courseId) return c;
@@ -2220,10 +2602,20 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       })
     );
+    if (nextCourse && canWriteCurriculumToCloud()) {
+      runCloudWrite(
+        () => saveCourseToFirestore(nextCourse!),
+        { warningExtractor: res => (res.warnings.length > 0 ? res.warnings[0] : undefined) }
+      ).catch(() => {});
+    }
   };
 
   const setCourseModulesOrder = (courseId: string, modules: CourseModule[]) => {
     const today = new Date().toISOString().split('T')[0];
+    const current = coursesRef.current.find(c => c.id === courseId);
+    const nextCourse: Course | undefined = current
+      ? { ...current, modules, modulesCount: modules.length, updatedAt: today }
+      : undefined;
     setCourses(prev =>
       prev.map(c =>
         c.id === courseId
@@ -2236,6 +2628,12 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : c
       )
     );
+    if (nextCourse && canWriteCurriculumToCloud()) {
+      runCloudWrite(
+        () => saveCourseToFirestore(nextCourse),
+        { warningExtractor: res => (res.warnings.length > 0 ? res.warnings[0] : undefined) }
+      ).catch(() => {});
+    }
   };
 
   // Ownership helper: Admins can access all courses; Instructors only courses they created
@@ -2320,6 +2718,9 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     };
 
     setClasses(prev => [newClass, ...prev]);
+    if (canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(newClass)).catch(() => {});
+    }
     triggerSystemNotification(
       `Class Created: ${newClass.sectionCode}`,
       `${newClass.name} created under ${targetCourse.code} (${startDate} – ${endDate}).`,
@@ -2332,6 +2733,24 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     classId: string,
     updates: Partial<Omit<CourseClass, 'id' | 'courseId' | 'courseCode' | 'courseTitle'>>
   ) => {
+    let nextClass: CourseClass | undefined;
+    const currentCls = classesRef.current.find(c => c.id === classId);
+    if (currentCls) {
+      const nextEndDate = updates.endDate || updates.expiresAt || currentCls.endDate;
+      const nextStartDate = updates.startDate || currentCls.startDate;
+      const today = new Date().toISOString().split('T')[0];
+      const nextStatus: CourseClass['status'] =
+        updates.status ||
+        (nextStartDate > today ? 'upcoming' : nextEndDate < today ? 'completed' : 'active');
+      nextClass = {
+        ...currentCls,
+        ...updates,
+        startDate: nextStartDate,
+        endDate: nextEndDate,
+        expiresAt: nextEndDate,
+        status: nextStatus
+      };
+    }
     setClasses(prev =>
       prev.map(cls => {
         if (cls.id !== classId) return cls;
@@ -2351,10 +2770,16 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
       })
     );
+    if (nextClass && canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(nextClass!)).catch(() => {});
+    }
   };
 
   const deleteClass = (classId: string) => {
     setClasses(prev => prev.filter(c => c.id !== classId));
+    if (canWriteCurriculumToCloud()) {
+      runCloudWrite(() => deleteCourseClassFromFirestore(classId)).catch(() => {});
+    }
   };
 
   const enrollStudentInClass = (
@@ -2442,13 +2867,14 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     }
 
     if (!targetClass.enrolledStudentIds.includes(targetStudentId)) {
-      setClasses(prev =>
-        prev.map(c =>
-          c.id === classId
-            ? { ...c, enrolledStudentIds: [...c.enrolledStudentIds, targetStudentId] }
-            : c
-        )
-      );
+      const updatedClass: CourseClass = {
+        ...targetClass,
+        enrolledStudentIds: [...targetClass.enrolledStudentIds, targetStudentId]
+      };
+      setClasses(prev => prev.map(c => (c.id === classId ? updatedClass : c)));
+      if (canWriteCurriculumToCloud()) {
+        runCloudWrite(() => saveCourseClassToFirestore(updatedClass)).catch(() => {});
+      }
     }
 
     if (!resolvedUser || !resolvedUser.enrolledCourseIds.includes(targetCourse.id)) {
@@ -2457,7 +2883,42 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
           c.id === targetCourse.id ? { ...c, enrolledCount: c.enrolledCount + 1 } : c
         )
       );
+      if (canWriteCurriculumToCloud()) {
+        runCloudWrite(() =>
+          saveCourseMetaToFirestore({ ...targetCourse, enrolledCount: targetCourse.enrolledCount + 1 })
+        ).catch(() => {});
+      }
     }
+
+    const existingProg = progressRef.current.find(
+      p => p.studentId === targetStudentId && p.courseId === targetCourse.id
+    );
+    const nextProgressRecord: StudentProgressRecord = existingProg
+      ? {
+          ...existingProg,
+          startDate: enrollmentWindow.startDate,
+          endDate: enrollmentWindow.endDate,
+          expiresAt: enrollmentWindow.expiresAt
+        }
+      : {
+          studentId: targetStudentId,
+          studentName: targetStudentName,
+          studentEmail: targetStudentEmail,
+          avatar: targetStudentAvatar,
+          courseId: targetCourse.id,
+          courseCode: targetCourse.code,
+          courseTitle: targetCourse.title,
+          progressPercent: 0,
+          completedModulesCount: 0,
+          totalModulesCount: targetCourse.modules.length,
+          quizAverage: 0,
+          lastActive: 'Just enrolled',
+          status: 'active',
+          timeSpentHours: 0,
+          startDate: enrollmentWindow.startDate,
+          endDate: enrollmentWindow.endDate,
+          expiresAt: enrollmentWindow.expiresAt
+        };
 
     setStudentProgressList(prev => {
       const existingProgress = prev.find(
@@ -2475,27 +2936,15 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
             : p
         );
       }
-      const newRecord: StudentProgressRecord = {
-        studentId: targetStudentId,
-        studentName: targetStudentName,
-        studentEmail: targetStudentEmail,
-        avatar: targetStudentAvatar,
-        courseId: targetCourse.id,
-        courseCode: targetCourse.code,
-        courseTitle: targetCourse.title,
-        progressPercent: 0,
-        completedModulesCount: 0,
-        totalModulesCount: targetCourse.modules.length,
-        quizAverage: 0,
-        lastActive: 'Just enrolled',
-        status: 'active',
-        timeSpentHours: 0,
-        startDate: enrollmentWindow.startDate,
-        endDate: enrollmentWindow.endDate,
-        expiresAt: enrollmentWindow.expiresAt
-      };
-      return [newRecord, ...prev];
+      return [nextProgressRecord, ...prev];
     });
+
+    if (canWriteCurriculumToCloud()) {
+      const completedIds = (resolvedUser?.completedModuleIds || []).filter(id =>
+        targetCourse.modules.some(m => m.id === id)
+      );
+      runCloudWrite(() => saveStudentProgressToFirestore(nextProgressRecord, completedIds)).catch(() => {});
+    }
 
     triggerSystemNotification(
       `Student Enrolled in ${targetClass.sectionCode}`,
@@ -2506,6 +2955,10 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const removeStudentFromClass = (classId: string, studentId: string) => {
+    const current = classesRef.current.find(c => c.id === classId);
+    const updated: CourseClass | undefined = current
+      ? { ...current, enrolledStudentIds: current.enrolledStudentIds.filter(id => id !== studentId) }
+      : undefined;
     setClasses(prev =>
       prev.map(c =>
         c.id === classId
@@ -2513,6 +2966,9 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : c
       )
     );
+    if (updated && canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(updated)).catch(() => {});
+    }
   };
 
   const inviteStudentsToClass = (
@@ -2535,16 +2991,14 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     });
 
     const newEmails = created.map(i => i.email.toLowerCase());
-    setClasses(prev =>
-      prev.map(c =>
-        c.id === classId
-          ? {
-              ...c,
-              invitedEmails: Array.from(new Set([...c.invitedEmails, ...newEmails]))
-            }
-          : c
-      )
-    );
+    const updatedClass: CourseClass = {
+      ...targetClass,
+      invitedEmails: Array.from(new Set([...targetClass.invitedEmails, ...newEmails]))
+    };
+    setClasses(prev => prev.map(c => (c.id === classId ? updatedClass : c)));
+    if (canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(updatedClass)).catch(() => {});
+    }
     return created;
   };
 
@@ -2572,13 +3026,14 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
       createdAt: stamp
     };
 
-    setClasses(prev =>
-      prev.map(cls =>
-        cls.id === classId
-          ? { ...cls, announcements: [newAnnouncement, ...(cls.announcements || [])] }
-          : cls
-      )
-    );
+    const updatedClass: CourseClass = {
+      ...targetClass,
+      announcements: [newAnnouncement, ...(targetClass.announcements || [])]
+    };
+    setClasses(prev => prev.map(cls => (cls.id === classId ? updatedClass : cls)));
+    if (canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(updatedClass)).catch(() => {});
+    }
 
     triggerSystemNotification(
       `Class Announcement · ${targetClass.sectionCode}`,
@@ -2588,6 +3043,15 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
   };
 
   const togglePinClassAnnouncement = (classId: string, announcementId: string) => {
+    const current = classesRef.current.find(c => c.id === classId);
+    const updatedClass: CourseClass | undefined = current
+      ? {
+          ...current,
+          announcements: (current.announcements || []).map(a =>
+            a.id === announcementId ? { ...a, pinned: !a.pinned } : a
+          )
+        }
+      : undefined;
     setClasses(prev =>
       prev.map(cls =>
         cls.id === classId
@@ -2600,9 +3064,19 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : cls
       )
     );
+    if (updatedClass && canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(updatedClass)).catch(() => {});
+    }
   };
 
   const deleteClassAnnouncement = (classId: string, announcementId: string) => {
+    const current = classesRef.current.find(c => c.id === classId);
+    const updatedClass: CourseClass | undefined = current
+      ? {
+          ...current,
+          announcements: (current.announcements || []).filter(a => a.id !== announcementId)
+        }
+      : undefined;
     setClasses(prev =>
       prev.map(cls =>
         cls.id === classId
@@ -2613,6 +3087,9 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
           : cls
       )
     );
+    if (updatedClass && canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(updatedClass)).catch(() => {});
+    }
   };
 
   const markClassAttendance = (
@@ -2621,6 +3098,13 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     studentId: string,
     status: AttendanceStatus
   ) => {
+    const current = classesRef.current.find(c => c.id === classId);
+    let updatedClass: CourseClass | undefined;
+    if (current) {
+      const records = { ...(current.attendanceRecords || {}) };
+      records[sessionDate] = { ...(records[sessionDate] || {}), [studentId]: status };
+      updatedClass = { ...current, attendanceRecords: records };
+    }
     setClasses(prev =>
       prev.map(cls => {
         if (cls.id !== classId) return cls;
@@ -2632,6 +3116,9 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ...cls, attendanceRecords: records };
       })
     );
+    if (updatedClass && canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(updatedClass!)).catch(() => {});
+    }
   };
 
   const markAllClassAttendance = (
@@ -2639,6 +3126,15 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
     sessionDate: string,
     status: AttendanceStatus
   ) => {
+    const current = classesRef.current.find(c => c.id === classId);
+    let updatedClass: CourseClass | undefined;
+    if (current) {
+      const records = { ...(current.attendanceRecords || {}) };
+      const dayMap: Record<string, AttendanceStatus> = { ...(records[sessionDate] || {}) };
+      current.enrolledStudentIds.forEach(sid => { dayMap[sid] = status; });
+      records[sessionDate] = dayMap;
+      updatedClass = { ...current, attendanceRecords: records };
+    }
     setClasses(prev =>
       prev.map(cls => {
         if (cls.id !== classId) return cls;
@@ -2651,6 +3147,9 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         return { ...cls, attendanceRecords: records };
       })
     );
+    if (updatedClass && canWriteCurriculumToCloud()) {
+      runCloudWrite(() => saveCourseClassToFirestore(updatedClass!)).catch(() => {});
+    }
   };
 
   // Certificate Generation
@@ -3134,6 +3633,13 @@ export const AcademyProvider: React.FC<{ children: React.ReactNode }> = ({ child
         deleteModuleFromCourse,
         reorderModuleInCourse,
         setCourseModulesOrder,
+        cloudSyncState,
+        lastCloudSyncAt,
+        cloudSyncError,
+        isMigratingToCloud,
+        migrationSummary,
+        refreshFromCloud,
+        syncAllDataToCloud,
         classes,
         getOwnedCoursesForUser,
         createClass,

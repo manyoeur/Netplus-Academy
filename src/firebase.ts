@@ -12,17 +12,35 @@ import {
   collection,
   query,
   where,
+  orderBy,
+  limit,
+  writeBatch,
   serverTimestamp,
   deleteField
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 import {
+  Course,
+  CourseChapterSection,
+  CourseClass,
+  CourseModule,
   CoursePaymentMethod,
   CoursePaymentRecord,
   Invitation,
   InvitationStatus,
+  StudentProgressRecord,
   SubscriptionTier
 } from './types';
+import {
+  CloudMigrationSummary,
+  buildProgressDocId,
+  sanitizeCourseChapterPayload,
+  sanitizeCourseClassPayload,
+  sanitizeCourseMetaPayload,
+  sanitizeCourseModulePayload,
+  sanitizeFirestoreId,
+  sanitizeStudentProgressPayload
+} from './utils/courseCloudSync';
 import {
   ActiveLabDraft,
   SavedLabRecord,
@@ -1450,3 +1468,607 @@ export async function deleteLabExerciseTopologyFromFirestore(
     return false;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Courses (with /chapters and /modules subcollections), Classes & Progress
+// ---------------------------------------------------------------------------
+
+export interface HydratedProgressResult {
+  records: StudentProgressRecord[];
+  completedByUserCourse: Record<string, string[]>;
+}
+
+export async function fetchAllCoursesFromFirestore(
+  includeDrafts: boolean
+): Promise<Course[] | null> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return null;
+  const path = 'courses';
+  try {
+    const colRef = collection(db, path);
+    const q = includeDrafts
+      ? query(colRef, limit(100))
+      : query(colRef, where('isPublished', '==', true), limit(100));
+    const snap = await getDocs(q);
+    if (snap.empty) return [];
+
+    const hydrated: Course[] = await Promise.all(
+      snap.docs.map(async d => {
+        const data = d.data() as Record<string, any>;
+        const courseId = String(data.id || d.id);
+
+        const [chaptersSnap, modulesSnap] = await Promise.all([
+          getDocs(query(collection(db, 'courses', courseId, 'chapters'), orderBy('orderIndex', 'asc'), limit(100))),
+          getDocs(query(collection(db, 'courses', courseId, 'modules'), orderBy('orderIndex', 'asc'), limit(250)))
+        ]);
+
+        const chapters: CourseChapterSection[] = chaptersSnap.docs.map(chDoc => {
+          const ch = chDoc.data() as Record<string, any>;
+          return {
+            id: String(ch.id || chDoc.id),
+            title: String(ch.title || 'Chapter'),
+            ...(typeof ch.summary === 'string' && ch.summary ? { summary: ch.summary } : {}),
+            ...(typeof ch.contentMarkdown === 'string' ? { contentMarkdown: ch.contentMarkdown } : {}),
+            mainContents: Array.isArray(ch.mainContents) ? ch.mainContents : []
+          };
+        });
+
+        const modules: CourseModule[] = modulesSnap.docs.map(modDoc => {
+          const m = modDoc.data() as Record<string, any>;
+          return {
+            id: String(m.id || modDoc.id),
+            title: String(m.title || 'Lesson'),
+            type: (m.type || 'theory') as CourseModule['type'],
+            durationMin: Number(m.durationMin) || 15,
+            summary: String(m.summary || ''),
+            ...(typeof m.chapterTitle === 'string' ? { chapterTitle: m.chapterTitle } : {}),
+            ...(typeof m.mainContentTitle === 'string' ? { mainContentTitle: m.mainContentTitle } : {}),
+            ...(typeof m.contentMarkdown === 'string' ? { contentMarkdown: m.contentMarkdown } : {}),
+            ...(typeof m.videoUrl === 'string' ? { videoUrl: m.videoUrl } : {}),
+            ...(typeof m.videoDuration === 'string' ? { videoDuration: m.videoDuration } : {}),
+            ...(m.quiz ? { quiz: m.quiz } : {}),
+            ...(m.checkpointQuiz ? { checkpointQuiz: m.checkpointQuiz } : {}),
+            ...(typeof m.disableCheckpoint === 'boolean' ? { disableCheckpoint: m.disableCheckpoint } : {}),
+            ...(m.lab ? { lab: m.lab } : {}),
+            ...(m.flashcards ? { flashcards: m.flashcards } : {})
+          };
+        });
+
+        const updatedStr =
+          typeof data.clientUpdatedAt === 'string' && data.clientUpdatedAt
+            ? data.clientUpdatedAt
+            : data.updatedAt && typeof data.updatedAt.toDate === 'function'
+            ? data.updatedAt.toDate().toISOString().split('T')[0]
+            : new Date().toISOString().split('T')[0];
+
+        return {
+          id: courseId,
+          code: String(data.code || 'COURSE'),
+          title: String(data.title || 'Untitled Course'),
+          subtitle: String(data.subtitle || ''),
+          category: (data.category || 'Enterprise Routing & Switching') as Course['category'],
+          level: (data.level || 'Intermediate') as Course['level'],
+          instructor:
+            data.instructor && typeof data.instructor === 'object'
+              ? {
+                  name: String(data.instructor.name || 'Instructor'),
+                  title: String(data.instructor.title || 'Network Instructor'),
+                  avatar: String(data.instructor.avatar || '')
+                }
+              : { name: 'Instructor', title: 'Network Instructor', avatar: '' },
+          rating: Number(data.rating) || 4.8,
+          reviewsCount: Number(data.reviewsCount) || 0,
+          durationHours: Number(data.durationHours) || 1,
+          modulesCount: modules.length || Number(data.modulesCount) || 0,
+          enrolledCount: Number(data.enrolledCount) || 0,
+          price: Number(data.price) || 0,
+          bannerColor: String(data.bannerColor || 'from-blue-600 to-cyan-500'),
+          ...(typeof data.thumbnail === 'string' && data.thumbnail ? { thumbnail: data.thumbnail } : {}),
+          badge: String(data.badge || 'Core'),
+          description: String(data.description || ''),
+          prerequisites: Array.isArray(data.prerequisites) ? data.prerequisites.map(String) : [],
+          learningOutcomes: Array.isArray(data.learningOutcomes) ? data.learningOutcomes.map(String) : [],
+          chapters,
+          modules,
+          ...(data.gradingCriteria ? { gradingCriteria: data.gradingCriteria } : {}),
+          ...(typeof data.disableRetentionChecks === 'boolean'
+            ? { disableRetentionChecks: data.disableRetentionChecks }
+            : {}),
+          ...(typeof data.createdById === 'string' ? { createdById: data.createdById } : {}),
+          ...(typeof data.createdByEmail === 'string' ? { createdByEmail: data.createdByEmail } : {}),
+          isPublished: Boolean(data.isPublished),
+          updatedAt: updatedStr,
+          ...(typeof data.defaultAccessDays === 'number' ? { defaultAccessDays: data.defaultAccessDays } : {})
+        };
+      })
+    );
+
+    return hydrated;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    return null;
+  }
+}
+
+export async function saveCourseMetaToFirestore(course: Course): Promise<{ ok: boolean; warning?: string }> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return { ok: false };
+  const uid = auth.currentUser.uid;
+  const safeId = sanitizeFirestoreId(course.id, 'course');
+  const path = `courses/${safeId}`;
+  const ref = doc(db, 'courses', safeId);
+  const payload = sanitizeCourseMetaPayload(course, uid);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+    return { ok: false, warning: error instanceof Error ? error.message : 'Failed to save course metadata' };
+  }
+}
+
+export async function saveCourseChapterToFirestore(
+  courseId: string,
+  chapter: CourseChapterSection,
+  orderIndex: number
+): Promise<{ ok: boolean; warning?: string }> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return { ok: false };
+  const uid = auth.currentUser.uid;
+  const safeCourseId = sanitizeFirestoreId(courseId, 'course');
+  const safeChapterId = sanitizeFirestoreId(chapter.id, `chap-${orderIndex}`);
+  const { payload, check } = sanitizeCourseChapterPayload(safeCourseId, chapter, orderIndex, uid);
+  if (check.isOversized) {
+    return { ok: false, warning: check.warning };
+  }
+  const path = `courses/${safeCourseId}/chapters/${safeChapterId}`;
+  const ref = doc(db, 'courses', safeCourseId, 'chapters', safeChapterId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+    return { ok: false, warning: error instanceof Error ? error.message : 'Failed to save chapter' };
+  }
+}
+
+export async function deleteCourseChapterFromFirestore(
+  courseId: string,
+  chapterId: string
+): Promise<boolean> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return false;
+  const safeCourseId = sanitizeFirestoreId(courseId, 'course');
+  const safeChapterId = sanitizeFirestoreId(chapterId, 'chap');
+  const path = `courses/${safeCourseId}/chapters/${safeChapterId}`;
+  try {
+    await deleteDoc(doc(db, 'courses', safeCourseId, 'chapters', safeChapterId));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+    return false;
+  }
+}
+
+export async function saveCourseModuleToFirestore(
+  courseId: string,
+  mod: CourseModule,
+  orderIndex: number
+): Promise<{ ok: boolean; warning?: string }> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return { ok: false };
+  const uid = auth.currentUser.uid;
+  const safeCourseId = sanitizeFirestoreId(courseId, 'course');
+  const safeModuleId = sanitizeFirestoreId(mod.id, `mod-${orderIndex}`);
+  const { payload, check } = sanitizeCourseModulePayload(safeCourseId, mod, orderIndex, uid);
+  if (check.isOversized) {
+    return { ok: false, warning: check.warning };
+  }
+  const path = `courses/${safeCourseId}/modules/${safeModuleId}`;
+  const ref = doc(db, 'courses', safeCourseId, 'modules', safeModuleId);
+
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    return { ok: true };
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+    return { ok: false, warning: error instanceof Error ? error.message : 'Failed to save module' };
+  }
+}
+
+export async function deleteCourseModuleFromFirestore(
+  courseId: string,
+  moduleId: string
+): Promise<boolean> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return false;
+  const safeCourseId = sanitizeFirestoreId(courseId, 'course');
+  const safeModuleId = sanitizeFirestoreId(moduleId, 'mod');
+  const path = `courses/${safeCourseId}/modules/${safeModuleId}`;
+  try {
+    await deleteDoc(doc(db, 'courses', safeCourseId, 'modules', safeModuleId));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+    return false;
+  }
+}
+
+export async function saveCourseToFirestore(
+  course: Course,
+  options?: { pruneRemoved?: boolean }
+): Promise<{ chaptersSaved: number; modulesSaved: number; warnings: string[] }> {
+  const warnings: string[] = [];
+  if (!auth.currentUser || !auth.currentUser.emailVerified) {
+    return { chaptersSaved: 0, modulesSaved: 0, warnings: ['Not signed in with verified email.'] };
+  }
+
+  // Write parent course document first so subcollection security rules `exists()` checks succeed.
+  const metaRes = await saveCourseMetaToFirestore(course);
+  if (!metaRes.ok) {
+    if (metaRes.warning) warnings.push(`Course "${course.title}": ${metaRes.warning}`);
+    return { chaptersSaved: 0, modulesSaved: 0, warnings };
+  }
+
+  const safeCourseId = sanitizeFirestoreId(course.id, 'course');
+  const chapters = Array.isArray(course.chapters) ? course.chapters : [];
+  const modules = Array.isArray(course.modules) ? course.modules : [];
+  let chaptersSaved = 0;
+  let modulesSaved = 0;
+
+  // Save chapters
+  for (let i = 0; i < chapters.length; i++) {
+    const res = await saveCourseChapterToFirestore(safeCourseId, chapters[i], i);
+    if (res.ok) chaptersSaved += 1;
+    else if (res.warning) warnings.push(res.warning);
+  }
+
+  // Save modules
+  for (let i = 0; i < modules.length; i++) {
+    const res = await saveCourseModuleToFirestore(safeCourseId, modules[i], i);
+    if (res.ok) modulesSaved += 1;
+    else if (res.warning) warnings.push(res.warning);
+  }
+
+  // Optionally prune deleted chapters/modules
+  if (options?.pruneRemoved) {
+    const keepChapterIds = new Set(chapters.map((ch, idx) => sanitizeFirestoreId(ch.id, `chap-${idx}`)));
+    const keepModuleIds = new Set(modules.map((m, idx) => sanitizeFirestoreId(m.id, `mod-${idx}`)));
+
+    const [existingChapters, existingModules] = await Promise.all([
+      getDocs(query(collection(db, 'courses', safeCourseId, 'chapters'), limit(200))),
+      getDocs(query(collection(db, 'courses', safeCourseId, 'modules'), limit(500)))
+    ]);
+
+    const batch = writeBatch(db);
+    let deletes = 0;
+    existingChapters.docs.forEach(d => {
+      if (!keepChapterIds.has(d.id)) {
+        batch.delete(d.ref);
+        deletes += 1;
+      }
+    });
+    existingModules.docs.forEach(d => {
+      if (!keepModuleIds.has(d.id)) {
+        batch.delete(d.ref);
+        deletes += 1;
+      }
+    });
+    if (deletes > 0) {
+      await batch.commit();
+    }
+  }
+
+  return { chaptersSaved, modulesSaved, warnings };
+}
+
+export async function deleteCourseFromFirestore(courseId: string): Promise<boolean> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return false;
+  const safeCourseId = sanitizeFirestoreId(courseId, 'course');
+  const path = `courses/${safeCourseId}`;
+  try {
+    const [chSnap, modSnap] = await Promise.all([
+      getDocs(query(collection(db, 'courses', safeCourseId, 'chapters'), limit(200))),
+      getDocs(query(collection(db, 'courses', safeCourseId, 'modules'), limit(500)))
+    ]);
+    const batch = writeBatch(db);
+    chSnap.docs.forEach(d => batch.delete(d.ref));
+    modSnap.docs.forEach(d => batch.delete(d.ref));
+    batch.delete(doc(db, 'courses', safeCourseId));
+    await batch.commit();
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+    return false;
+  }
+}
+
+export async function fetchCourseClassesFromFirestore(
+  isInstructorOrAdminUser: boolean
+): Promise<CourseClass[] | null> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return null;
+  const path = 'courseClasses';
+  try {
+    const colRef = collection(db, path);
+    const q = isInstructorOrAdminUser
+      ? query(colRef, limit(200))
+      : query(colRef, where('enrolledStudentIds', 'array-contains', auth.currentUser.uid), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map(d => {
+      const data = d.data() as Record<string, any>;
+      return {
+        id: String(data.id || d.id),
+        name: String(data.name || 'Class'),
+        sectionCode: String(data.sectionCode || 'SEC'),
+        ...(typeof data.joinCode === 'string' ? { joinCode: data.joinCode } : {}),
+        ...(typeof data.enrollmentOpen === 'boolean' ? { enrollmentOpen: data.enrollmentOpen } : {}),
+        ...(typeof data.meetingUrl === 'string' ? { meetingUrl: data.meetingUrl } : {}),
+        ...(data.deliveryType === 'Instructor-led' || data.deliveryType === 'Self-paced'
+          ? { deliveryType: data.deliveryType }
+          : {}),
+        ...(typeof data.language === 'string' ? { language: data.language } : {}),
+        ...(typeof data.pinned === 'boolean' ? { pinned: data.pinned } : {}),
+        courseId: String(data.courseId || ''),
+        courseCode: String(data.courseCode || ''),
+        courseTitle: String(data.courseTitle || ''),
+        instructorId: String(data.instructorId || ''),
+        instructorName: String(data.instructorName || 'Instructor'),
+        instructorEmail: String(data.instructorEmail || ''),
+        ...(typeof data.instructorAvatar === 'string' ? { instructorAvatar: data.instructorAvatar } : {}),
+        scheduleLabel: String(data.scheduleLabel || ''),
+        startDate: String(data.startDate || ''),
+        endDate: String(data.endDate || ''),
+        expiresAt: String(data.expiresAt || data.endDate || ''),
+        maxSeats: Number(data.maxSeats) || 30,
+        enrolledStudentIds: Array.isArray(data.enrolledStudentIds) ? data.enrolledStudentIds.map(String) : [],
+        invitedEmails: Array.isArray(data.invitedEmails) ? data.invitedEmails.map(String) : [],
+        announcements: Array.isArray(data.announcements) ? data.announcements : [],
+        attendanceRecords: data.attendanceRecords && typeof data.attendanceRecords === 'object' ? data.attendanceRecords : {},
+        ...(typeof data.notes === 'string' ? { notes: data.notes } : {}),
+        status:
+          data.status === 'upcoming' || data.status === 'completed'
+            ? data.status
+            : 'active',
+        createdAt: String(data.clientCreatedAt || new Date().toISOString().split('T')[0])
+      };
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    return null;
+  }
+}
+
+export async function saveCourseClassToFirestore(cls: CourseClass): Promise<boolean> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return false;
+  const safeId = sanitizeFirestoreId(cls.id, 'class');
+  const path = `courseClasses/${safeId}`;
+  const ref = doc(db, 'courseClasses', safeId);
+  const payload = sanitizeCourseClassPayload(cls);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+    return false;
+  }
+}
+
+export async function deleteCourseClassFromFirestore(classId: string): Promise<boolean> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return false;
+  const safeId = sanitizeFirestoreId(classId, 'class');
+  const path = `courseClasses/${safeId}`;
+  try {
+    await deleteDoc(doc(db, 'courseClasses', safeId));
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.DELETE, path);
+    }
+    return false;
+  }
+}
+
+export async function fetchStudentProgressFromFirestore(
+  isInstructorOrAdminUser: boolean
+): Promise<HydratedProgressResult | null> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return null;
+  const path = 'studentCourseProgress';
+  try {
+    const colRef = collection(db, path);
+    const q = isInstructorOrAdminUser
+      ? query(colRef, limit(500))
+      : query(colRef, where('studentUid', '==', auth.currentUser.uid), limit(100));
+    const snap = await getDocs(q);
+    const completedByUserCourse: Record<string, string[]> = {};
+
+    const records: StudentProgressRecord[] = snap.docs.map(d => {
+      const data = d.data() as Record<string, any>;
+      const studentUid = String(data.studentUid || '');
+      const courseId = String(data.courseId || '');
+      if (Array.isArray(data.completedModuleIds)) {
+        completedByUserCourse[`${studentUid}::${courseId}`] = data.completedModuleIds.map(String);
+      }
+      return {
+        studentId: studentUid,
+        studentName: String(data.studentName || 'Student'),
+        studentEmail: String(data.studentEmail || ''),
+        avatar: String(data.avatar || ''),
+        courseId,
+        courseCode: String(data.courseCode || ''),
+        courseTitle: String(data.courseTitle || ''),
+        progressPercent: Number(data.progressPercent) || 0,
+        completedModulesCount: Number(data.completedModulesCount) || 0,
+        totalModulesCount: Number(data.totalModulesCount) || 0,
+        quizAverage: Number(data.quizAverage) || 0,
+        lastActive: String(data.lastActive || 'Just now'),
+        status:
+          data.status === 'completed' || data.status === 'behind' || data.status === 'inactive'
+            ? data.status
+            : 'active',
+        timeSpentHours: Number(data.timeSpentHours) || 0,
+        ...(typeof data.startDate === 'string' ? { startDate: data.startDate } : {}),
+        ...(typeof data.endDate === 'string' ? { endDate: data.endDate } : {}),
+        ...(typeof data.expiresAt === 'string' ? { expiresAt: data.expiresAt } : {})
+      };
+    });
+
+    return { records, completedByUserCourse };
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+    return null;
+  }
+}
+
+export async function saveStudentProgressToFirestore(
+  record: StudentProgressRecord,
+  completedModuleIds: string[]
+): Promise<boolean> {
+  if (!auth.currentUser || !auth.currentUser.emailVerified) return false;
+  const safeId = buildProgressDocId(record.studentId, record.courseId);
+  const path = `studentCourseProgress/${safeId}`;
+  const ref = doc(db, 'studentCourseProgress', safeId);
+  const payload = sanitizeStudentProgressPayload(record, completedModuleIds);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, {
+        ...payload,
+        updatedAt: serverTimestamp()
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message.toLowerCase().includes('permission')) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+    return false;
+  }
+}
+
+export async function migrateAllAcademyDataToFirestore(params: {
+  courses: Course[];
+  classes: CourseClass[];
+  progressRecords: StudentProgressRecord[];
+  getCompletedModuleIds: (studentId: string, courseId: string) => string[];
+}): Promise<CloudMigrationSummary> {
+  const warnings: string[] = [];
+  let coursesSynced = 0;
+  let chaptersSynced = 0;
+  let modulesSynced = 0;
+  let classesSynced = 0;
+  let progressSynced = 0;
+
+  if (!auth.currentUser || !auth.currentUser.emailVerified) {
+    return {
+      coursesSynced,
+      chaptersSynced,
+      modulesSynced,
+      classesSynced,
+      progressSynced,
+      warnings: ['Please sign in with a verified admin or instructor Google account first.'],
+      completedAt: new Date().toISOString()
+    };
+  }
+
+  for (const course of params.courses) {
+    const res = await saveCourseToFirestore(course, { pruneRemoved: false });
+    if (res.warnings.length > 0) warnings.push(...res.warnings);
+    coursesSynced += 1;
+    chaptersSynced += res.chaptersSaved;
+    modulesSynced += res.modulesSaved;
+  }
+
+  for (const cls of params.classes) {
+    const ok = await saveCourseClassToFirestore(cls);
+    if (ok) classesSynced += 1;
+    else warnings.push(`Could not sync class "${cls.name}".`);
+  }
+
+  for (const record of params.progressRecords) {
+    const completed = params.getCompletedModuleIds(record.studentId, record.courseId);
+    const ok = await saveStudentProgressToFirestore(record, completed);
+    if (ok) progressSynced += 1;
+    else warnings.push(`Could not sync progress for "${record.studentName}" (${record.courseCode}).`);
+  }
+
+  return {
+    coursesSynced,
+    chaptersSynced,
+    modulesSynced,
+    classesSynced,
+    progressSynced,
+    warnings,
+    completedAt: new Date().toISOString()
+  };
+}
+
