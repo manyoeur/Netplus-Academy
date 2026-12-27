@@ -42,7 +42,9 @@ import {
   List,
   SquareStack,
   CloudUpload,
-  Loader2
+  Loader2,
+  FileUp,
+  Download
 } from 'lucide-react';
 import {
   FlashcardCategory,
@@ -54,6 +56,12 @@ import {
   hasModuleBuiltinCheckpoint
 } from '../../data/checkpointQuizzes';
 import { CourseModuleBuilder } from './CourseModuleBuilder';
+import {
+  CourseMarkdownImportPayload,
+  MarkdownCourseImporterModal
+} from './MarkdownCourseImporterModal';
+import { MarkdownCourseExporterModal } from './MarkdownCourseExporterModal';
+import { mergeCourseMarkdownImport } from '../../utils/markdownToCourseParser';
 import { CourseThumbnail } from '../Courses/CourseThumbnail';
 import {
   HierarchyContentWorkspace,
@@ -512,6 +520,8 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
 
   // Drag-and-Drop Module Builder Studio & Card Outline State
   const [builderCourseId, setBuilderCourseId] = useState<string | null>(null);
+  const [mdImportCourseId, setMdImportCourseId] = useState<string | null>(null);
+  const [mdExportCourseId, setMdExportCourseId] = useState<string | null>(null);
   const [courseDisplayView, setCourseDisplayView] = useState<'thumbnail' | 'list'>(() => {
     try {
       const saved = window.localStorage.getItem('netpulse_course_manager_view');
@@ -3026,6 +3036,26 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
 
                         <button
                           type="button"
+                          onClick={() => setMdImportCourseId(course.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-cyan-400 text-slate-700 dark:text-slate-200 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
+                          title="Import chapters and lessons from a Markdown (.md) file or pasted outline"
+                        >
+                          <FileUp className="w-3.5 h-3.5" />
+                          <span>Import .md</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => setMdExportCourseId(course.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:border-blue-400 hover:text-blue-600 dark:hover:text-cyan-400 text-slate-700 dark:text-slate-200 text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
+                          title="Export course chapters and lessons as .md, .zip folder, or JSON backup"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Export</span>
+                        </button>
+
+                        <button
+                          type="button"
                           onClick={() => setBuilderCourseId(course.id)}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-semibold whitespace-nowrap shrink-0 transition-colors"
                           title="Open Drag-and-Drop Module & Quiz Builder"
@@ -5162,6 +5192,44 @@ export const ManagementPanel: React.FC<ManagementPanelProps> = ({ initialTab = '
           setHierarchyEditorModal(null);
         }}
       />
+
+      {(() => {
+        const mdImportCourse = mdImportCourseId
+          ? courses.find(c => c.id === mdImportCourseId)
+          : undefined;
+        if (!mdImportCourse) return null;
+        return (
+          <MarkdownCourseImporterModal
+            isOpen
+            course={mdImportCourse}
+            onClose={() => setMdImportCourseId(null)}
+            onImport={(payload: CourseMarkdownImportPayload) => {
+              const merged = mergeCourseMarkdownImport(mdImportCourse, payload);
+              updateCourse(mdImportCourse.id, merged);
+              setMdImportCourseId(null);
+              showToast(
+                payload.mode === 'replace'
+                  ? `Replaced ${mdImportCourse.code} outline with ${payload.chapterCount} chapter${payload.chapterCount === 1 ? '' : 's'} & ${payload.lessonCount} lesson${payload.lessonCount === 1 ? '' : 's'}`
+                  : `Imported ${payload.chapterCount} chapter${payload.chapterCount === 1 ? '' : 's'} & ${payload.lessonCount} lesson${payload.lessonCount === 1 ? '' : 's'} into ${mdImportCourse.code}`
+              );
+            }}
+          />
+        );
+      })()}
+      {(() => {
+        const mdExportCourse = mdExportCourseId
+          ? courses.find(c => c.id === mdExportCourseId)
+          : undefined;
+        if (!mdExportCourse) return null;
+        return (
+          <MarkdownCourseExporterModal
+            isOpen
+            course={mdExportCourse}
+            onClose={() => setMdExportCourseId(null)}
+            onExported={showToast}
+          />
+        );
+      })()}
     </div>
   );
 };

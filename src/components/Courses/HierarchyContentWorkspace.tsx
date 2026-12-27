@@ -3,6 +3,7 @@ import {
   BookOpen,
   Code2,
   Columns2,
+  Download,
   Edit3,
   Eye,
   FileText,
@@ -62,6 +63,11 @@ import {
   ParsedMarkdownFile,
   readMarkdownFile
 } from './MarkdownImportModal';
+import {
+  exportStandaloneMarkdownDraft,
+  formatBytesReadable,
+  triggerDownload
+} from '../../utils/courseToMarkdownExporter';
 
 interface HierarchyContentWorkspaceProps {
   courseCode: string;
@@ -866,6 +872,21 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
     mdFileInputRef.current?.click();
   };
 
+  const handleExportMarkdownDraft = () => {
+    const currentText = valueRef.current;
+    const headingMatch = currentText.match(/^#\s+(.+)$/m);
+    const inferredTitle =
+      headingMatch?.[1]?.trim() ||
+      (resetKey ? resetKey.replace(/[:/\\]/g, ' ') : '') ||
+      'lesson-draft';
+    const exported = exportStandaloneMarkdownDraft(inferredTitle, currentText);
+    triggerDownload(exported.markdown, exported.filename, 'text/markdown;charset=utf-8');
+    setMdImportNotice({
+      kind: 'success',
+      text: `Exported "${exported.filename}" (${formatBytesReadable(exported.byteSize)}).`
+    });
+  };
+
   const renderTextarea = (extraRows: number, minHeightClass?: string) => (
     <textarea
       ref={textareaRef}
@@ -1034,6 +1055,15 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
             >
               <FileUp className="w-3.5 h-3.5 shrink-0" />
               <span>Import .md</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportMarkdownDraft}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-cyan-400 transition-colors whitespace-nowrap shrink-0"
+              title="Download this lesson draft as a Markdown (.md) file"
+            >
+              <Download className="w-3.5 h-3.5 shrink-0" />
+              <span>Export .md</span>
             </button>
           </div>
         )}

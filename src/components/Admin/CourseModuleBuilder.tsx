@@ -30,7 +30,9 @@ import {
   PinOff,
   SquareStack,
   Sparkles,
-  Loader2
+  Loader2,
+  FileUp,
+  Download
 } from 'lucide-react';
 import { useAcademy } from '../../context/AcademyContext';
 import {
@@ -46,6 +48,12 @@ import {
 import { RichMarkdownEditor } from '../Courses/HierarchyContentWorkspace';
 import { CloudSyncIndicator } from '../Courses/CloudSyncIndicator';
 import { UnsavedChangesModal } from '../Courses/UnsavedChangesModal';
+import {
+  CourseMarkdownImportPayload,
+  MarkdownCourseImporterModal
+} from './MarkdownCourseImporterModal';
+import { MarkdownCourseExporterModal } from './MarkdownCourseExporterModal';
+import { mergeCourseMarkdownImport } from '../../utils/markdownToCourseParser';
 import {
   FlashcardCategory,
   FlashcardItem
@@ -183,6 +191,8 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
   } = useAcademy();
 
   const [pendingCloseConfirm, setPendingCloseConfirm] = useState(false);
+  const [isMdImporterOpen, setIsMdImporterOpen] = useState(false);
+  const [isMdExporterOpen, setIsMdExporterOpen] = useState(false);
 
   const [dragPayload, setDragPayload] = useState<DragPayload | null>(null);
   const [activeDropIndex, setActiveDropIndex] = useState<number | null>(null);
@@ -1258,6 +1268,20 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
     }
   };
 
+  const handleCourseMarkdownImport = (payload: CourseMarkdownImportPayload) => {
+    const merged = mergeCourseMarkdownImport(course, payload);
+    updateCourse(course.id, merged);
+    setIsMdImporterOpen(false);
+    if (payload.mode === 'replace') {
+      setInspectorTarget({ kind: 'grading' });
+    }
+    onToast(
+      payload.mode === 'replace'
+        ? `Replaced outline with ${payload.chapterCount} chapter${payload.chapterCount === 1 ? '' : 's'} & ${payload.lessonCount} lesson${payload.lessonCount === 1 ? '' : 's'} from Markdown`
+        : `Imported ${payload.chapterCount} chapter${payload.chapterCount === 1 ? '' : 's'} & ${payload.lessonCount} lesson${payload.lessonCount === 1 ? '' : 's'} from Markdown`
+    );
+  };
+
   return (
     <div className="space-y-4">
       {/* Builder Header Bar */}
@@ -1327,6 +1351,24 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
                 </span>
               </button>
             )}
+          <button
+            type="button"
+            onClick={() => setIsMdImporterOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-cyan-400 transition-colors whitespace-nowrap shrink-0"
+            title="Import chapters and lessons from a Markdown (.md) file or pasted outline"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            <span>Import .md</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsMdExporterOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-400 hover:text-blue-600 dark:hover:text-cyan-400 transition-colors whitespace-nowrap shrink-0"
+            title="Export course chapters and lessons as .md, .zip folder, or JSON backup"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Export .md</span>
+          </button>
           <button
             type="button"
             onClick={() => setInspectorTarget({ kind: 'grading' })}
@@ -3258,6 +3300,20 @@ export const CourseModuleBuilder: React.FC<CourseModuleBuilderProps> = ({
           setPendingCloseConfirm(false);
           onClose();
         }}
+      />
+
+      <MarkdownCourseImporterModal
+        isOpen={isMdImporterOpen}
+        course={course}
+        onClose={() => setIsMdImporterOpen(false)}
+        onImport={handleCourseMarkdownImport}
+      />
+
+      <MarkdownCourseExporterModal
+        isOpen={isMdExporterOpen}
+        course={course}
+        onClose={() => setIsMdExporterOpen(false)}
+        onExported={onToast}
       />
     </div>
   );
