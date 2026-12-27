@@ -6,6 +6,8 @@ import {
   Edit3,
   Eye,
   FileText,
+  FileUp,
+  CheckCircle2,
   Heading2,
   ImagePlus,
   List,
@@ -51,6 +53,15 @@ import { MarkdownVideoEmbed } from './MarkdownVideoEmbed';
 import { useAcademy } from '../../context/AcademyContext';
 import { CloudSyncIndicator } from './CloudSyncIndicator';
 import { UnsavedChangesModal } from './UnsavedChangesModal';
+import {
+  applyMarkdownFileImport,
+  formatBytesCompact,
+  isSupportedMarkdownFile,
+  MarkdownImportModal,
+  MarkdownImportMode,
+  ParsedMarkdownFile,
+  readMarkdownFile
+} from './MarkdownImportModal';
 
 interface HierarchyContentWorkspaceProps {
   courseCode: string;
@@ -506,9 +517,15 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
   const [isImageModalOpen, setIsImageModalOpen] = useState<boolean>(false);
   const [isTableModalOpen, setIsTableModalOpen] = useState<boolean>(false);
   const [isVideoModalOpen, setIsVideoModalOpen] = useState<boolean>(false);
+  const [pendingMdImport, setPendingMdImport] = useState<ParsedMarkdownFile | null>(null);
+  const [mdImportNotice, setMdImportNotice] = useState<{
+    kind: 'success' | 'error';
+    text: string;
+  } | null>(null);
   const [imageInsertError, setImageInsertError] = useState<string | null>(null);
   const [isTextareaDragOver, setIsTextareaDragOver] = useState<boolean>(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const mdFileInputRef = useRef<HTMLInputElement>(null);
   const savedSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const valueRef = useRef<string>(value);
   valueRef.current = value;
@@ -518,8 +535,16 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
     setIsImageModalOpen(false);
     setIsTableModalOpen(false);
     setIsVideoModalOpen(false);
+    setPendingMdImport(null);
+    setMdImportNotice(null);
     setImageInsertError(null);
   }, [resetKey, defaultTab]);
+
+  useEffect(() => {
+    if (!mdImportNotice || mdImportNotice.kind !== 'success') return;
+    const timer = window.setTimeout(() => setMdImportNotice(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [mdImportNotice]);
 
   const applyTransform = (updater: (prev: string) => string) => {
     const next = updater(valueRef.current);
@@ -771,6 +796,76 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
     }
   };
 
+  const commitMarkdownImport = (
+    mode: MarkdownImportMode,
+    content: string,
+    fileMeta: ParsedMarkdownFile
+  ) => {
+    const el = textareaRef.current;
+    const currentVal = valueRef.current;
+    const sel =
+      savedSelectionRef.current ??
+      (el
+        ? {
+            start: el.selectionStart ?? currentVal.length,
+            end: el.selectionEnd ?? currentVal.length
+          }
+        : null);
+    savedSelectionRef.current = null;
+    applyTransform(prev => applyMarkdownFileImport(prev, content, mode, sel));
+    setPendingMdImport(null);
+    setEditorTab(prevTab => (prevTab === 'write' ? 'split' : prevTab));
+    const actionLabel =
+      mode === 'append' ? 'Appended' : mode === 'insert' ? 'Inserted' : 'Imported';
+    setMdImportNotice({
+      kind: 'success',
+      text: `${actionLabel} "${fileMeta.fileName}" (${fileMeta.lineCount} lines · ${formatBytesCompact(fileMeta.sizeBytes)})`
+    });
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus();
+    });
+  };
+
+  const handleMarkdownFileSelected = async (file: File) => {
+    setMdImportNotice(null);
+    setImageInsertError(null);
+    const el = textareaRef.current;
+    const len = valueRef.current.length;
+    savedSelectionRef.current = el
+      ? {
+          start: el.selectionStart ?? len,
+          end: el.selectionEnd ?? len
+        }
+      : { start: len, end: len };
+
+    try {
+      const parsed = await readMarkdownFile(file);
+      const hasExisting = Boolean(valueRef.current.trim());
+      if (!hasExisting && !parsed.hasFrontmatter && !parsed.wasTruncated) {
+        commitMarkdownImport('replace', parsed.rawContent, parsed);
+      } else {
+        setPendingMdImport(parsed);
+      }
+    } catch (err) {
+      setMdImportNotice({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Could not read Markdown file.'
+      });
+    }
+  };
+
+  const handleTriggerMdFilePicker = () => {
+    const el = textareaRef.current;
+    const len = valueRef.current.length;
+    savedSelectionRef.current = el
+      ? {
+          start: el.selectionStart ?? len,
+          end: el.selectionEnd ?? len
+        }
+      : { start: len, end: len };
+    mdFileInputRef.current?.click();
+  };
+
   const renderTextarea = (extraRows: number, minHeightClass?: string) => (
     <textarea
       ref={textareaRef}
@@ -803,12 +898,14 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
       onDragLeave={() => setIsTextareaDragOver(false)}
       onDrop={(e) => {
         const file = e.dataTransfer.files?.[0];
-        if (file && file.type.startsWith('image/')) {
+        setIsTextareaDragOver(false);
+        if (!file) return;
+        if (file.type.startsWith('image/')) {
           e.preventDefault();
-          setIsTextareaDragOver(false);
           void handleDirectImageFile(file);
-        } else {
-          setIsTextareaDragOver(false);
+        } else if (isSupportedMarkdownFile(file)) {
+          e.preventDefault();
+          void handleMarkdownFileSelected(file);
         }
       }}
       placeholder={placeholder}
@@ -929,9 +1026,56 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
               <Video className="w-3.5 h-3.5 text-blue-600 dark:text-cyan-400" />
               <span>Video</span>
             </button>
+            <button
+              type="button"
+              onClick={handleTriggerMdFilePicker}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/60 text-[11px] font-semibold text-blue-700 dark:text-cyan-300 hover:bg-blue-100 dark:hover:bg-blue-900/60 transition-colors whitespace-nowrap shrink-0"
+              title="Import content from a .md, .markdown, or .txt file"
+            >
+              <FileUp className="w-3.5 h-3.5 shrink-0" />
+              <span>Import .md</span>
+            </button>
           </div>
         )}
       </div>
+
+      <input
+        ref={mdFileInputRef}
+        type="file"
+        accept=".md,.markdown,.mdown,.mkd,.txt,text/markdown,text/plain"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) {
+            void handleMarkdownFileSelected(file);
+          }
+        }}
+      />
+
+      {mdImportNotice && (
+        <div
+          className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs ${
+            mdImportNotice.kind === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+              : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+          }`}
+          role={mdImportNotice.kind === 'error' ? 'alert' : 'status'}
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+            {mdImportNotice.kind === 'success' && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+            <span className="truncate">{mdImportNotice.text}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setMdImportNotice(null)}
+            className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+            aria-label="Dismiss notice"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {editorTab === 'write' ? (
         <div className="space-y-1.5">
@@ -1051,6 +1195,16 @@ export const RichMarkdownEditor: React.FC<RichMarkdownEditorProps> = ({
         isOpen={isVideoModalOpen}
         onClose={() => setIsVideoModalOpen(false)}
         onInsert={insertVideoMarkdown}
+      />
+      <MarkdownImportModal
+        parsedFile={pendingMdImport}
+        hasExistingContent={Boolean(value.trim())}
+        onClose={() => setPendingMdImport(null)}
+        onConfirmImport={(mode, content) => {
+          if (pendingMdImport) {
+            commitMarkdownImport(mode, content, pendingMdImport);
+          }
+        }}
       />
     </div>
   );
